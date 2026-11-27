@@ -7,7 +7,7 @@ Below our code there is only the operating system, called through hand-written P
 It runs two ways:
 
 ```
-        On Linux (WSL2) — the real thing                 On Windows — a workaround
+            On Linux (WSL2)                                  On Windows
  ┌────────────────────────────────────────┐   ┌────────────────────────────────────────┐
  │ SimpleTcp   TcpStack · TcpConnection   │   │ SimpleTcp   TcpStack · TcpConnection   │
  │             TcpStream                  │   │             TcpStream                  │
