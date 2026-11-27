@@ -1,28 +1,40 @@
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using SimpleNetSockets;
 
 namespace SimpleTcp;
 
 /// <summary>
-/// One TCP host on one link. A background thread receives segments and runs timers; API calls
-/// share the same lock (<see cref="Gate"/>), so all connection state is only touched under it.
+/// One TCP host on one link, run as an event loop. A single loop thread owns every connection and
+/// listener, and nothing else ever touches them. Incoming packets (from a small reader thread) and
+/// API calls (from any thread) are posted to the loop as work items. Timers wait in a queue, and the
+/// loop sleeps until either work arrives or the next timer is due.
 /// </summary>
 public sealed class TcpStack : IDisposable
 {
-    internal const int TickMs = 5; // how often timers are checked, so also the timer granularity
+    internal const int TickMs = 5;         // timer granularity assumed by the RTO formula (RFC 6298's G)
+    private const int ReaderPollMs = 100;  // how often the reader thread looks up to check for shutdown
     private const ushort FirstEphemeralPort = 49152;
 
-    internal readonly object Gate = new();
     private readonly ILink _link;
+    private readonly BlockingCollection<Action> _work = new();
+    private readonly Thread _loop;
+    private readonly Thread _reader;
+    private volatile bool _disposed;
+
+    // ---- Owned by the loop thread ----
     private readonly Dictionary<ushort, TcpServer> _listeners = new();
     private readonly Dictionary<ConnectionKey, TcpConnection> _connections = new();
-    private readonly Thread _loop;
-    private volatile bool _disposed;
+    // Each connection's next deadline (retransmit, probe, TIME-WAIT). Stale entries are skipped when popped.
+    private readonly PriorityQueue<TcpConnection, long> _timers = new();
     // Start somewhere random (RFC 6056), so a new stack doesn't reuse the last one's 4-tuples,
     // which a peer may still hold in TIME-WAIT.
     private ushort _nextEphemeralPort = (ushort)Random.Shared.Next(FirstEphemeralPort, ushort.MaxValue + 1);
 
     internal TcpSettings Settings { get; }
+
+    /// <summary>True once the stack is shutting down: every waiting call is being released.</summary>
+    internal bool IsShutDown { get; private set; }
 
     /// <summary>Our address on the link. Peers reach us at this host plus a TCP port.</summary>
     public IpEndpoint LocalHost => _link.LocalEndpoint;
@@ -31,46 +43,84 @@ public sealed class TcpStack : IDisposable
     {
         _link = link;
         Settings = settings ?? new TcpSettings();
-        _loop = new Thread(Run) { IsBackground = true, Name = $"tcp {link.LocalEndpoint}" };
+        _loop = new Thread(RunLoop) { IsBackground = true, Name = $"tcp loop {link.LocalEndpoint}" };
+        _reader = new Thread(RunReader) { IsBackground = true, Name = $"tcp reader {link.LocalEndpoint}" };
         _loop.Start();
+        _reader.Start();
     }
 
-    public TcpServer Listen(ushort port)
+    public TcpServer Listen(ushort port) => Invoke(() =>
     {
-        lock (Gate)
-        {
-            if (_listeners.ContainsKey(port)) throw new NetException((int)NetError.AddressInUse);
-            var server = new TcpServer(this, port);
-            _listeners[port] = server;
-            return server;
-        }
-    }
+        ObjectDisposedException.ThrowIf(IsShutDown, this);
+        if (_listeners.ContainsKey(port)) throw new NetException((int)NetError.AddressInUse);
+        var server = new TcpServer(this, port);
+        _listeners[port] = server;
+        return server;
+    });
 
     /// <summary>Opens a connection and waits for the handshake. Throws ConnectionRefused or TimedOut.</summary>
     public TcpConnection Connect(IpEndpoint remoteHost, ushort remotePort, int timeoutMs)
     {
-        lock (Gate)
+        var connection = Invoke(() =>
         {
+            ObjectDisposedException.ThrowIf(IsShutDown, this);
             var key = new ConnectionKey(PickEphemeralPort(), remoteHost, remotePort);
-            var connection = new TcpConnection(this, key, listener: null);
-            _connections[key] = connection;
-            connection.OpenActive();
+            var opening = new TcpConnection(this, key, listener: null);
+            _connections[key] = opening;
+            opening.OpenActive();
+            return opening;
+        });
 
-            try
-            {
-                WaitUntil(() => connection.State == TcpState.Established || connection.Error is not null, timeoutMs);
-            }
-            catch (NetException ex) when (ex.Error == NetError.TimedOut)
-            {
-                connection.Fail(NetError.TimedOut);
-            }
+        // Out of time: give up, but on the loop, so a handshake finishing at this very moment still counts.
+        if (!Completes(connection.Established, timeoutMs))
+            Post(() => { if (connection.State == TcpState.SynSent) connection.Fail(NetError.TimedOut); });
+        connection.Established.GetAwaiter().GetResult();
+        return connection;
+    }
 
-            if (connection.Error is { } error) throw new NetException((int)error);
-            return connection;
+    // ---- Talking to the loop (any thread) ----
+
+    internal void Post(Action work)
+    {
+        try
+        {
+            _work.Add(work);
+        }
+        catch (InvalidOperationException) // the queue was closed by Dispose
+        {
+            throw new ObjectDisposedException(nameof(TcpStack));
         }
     }
 
-    // ---- Internals: everything below runs with Gate held. ----
+    /// <summary>Runs <paramref name="work"/> on the loop and waits for its result (or exception).</summary>
+    internal T Invoke<T>(Func<T> work)
+    {
+        if (Thread.CurrentThread == _loop) return work();
+        var done = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Post(() =>
+        {
+            try { done.SetResult(work()); }
+            catch (Exception ex) { done.SetException(ex); }
+        });
+        return done.Task.GetAwaiter().GetResult();
+    }
+
+    internal void Invoke(Action work) => Invoke(() => { work(); return true; });
+
+    /// <summary>Waits up to <paramref name="timeoutMs"/> (-1 = forever) for the task. True if it finished, even with an error.</summary>
+    internal static bool Completes(Task task, int timeoutMs)
+    {
+        try
+        {
+            return task.Wait(timeoutMs);
+        }
+        catch (AggregateException)
+        {
+            return true;
+        }
+    }
+
+    // ---- Internals: everything below runs on the loop thread. ----
 
     internal readonly record struct ConnectionKey(ushort LocalPort, IpEndpoint RemoteHost, ushort RemotePort);
 
@@ -84,19 +134,14 @@ public sealed class TcpStack : IDisposable
 
     internal void StopListening(TcpServer server) => _listeners.Remove(server.Port);
 
-    /// <summary>Blocks (releasing Gate while waiting) until <paramref name="done"/> is true. -1 waits forever.</summary>
-    internal void WaitUntil(Func<bool> done, int timeoutMs)
+    /// <summary>Puts the connection's next deadline in the timer queue, if it's earlier than what's there.</summary>
+    internal void ScheduleTimer(TcpConnection connection)
     {
-        long deadline = timeoutMs < 0 ? long.MaxValue : Environment.TickCount64 + timeoutMs;
-        while (!done())
-        {
-            long left = deadline - Environment.TickCount64;
-            if (left <= 0) throw new NetException((int)NetError.TimedOut);
-            Monitor.Wait(Gate, (int)Math.Min(left, int.MaxValue));
-        }
+        long due = connection.NextDeadline;
+        if (due >= connection.ScheduledAt) return; // an earlier wake-up is already queued; it will reschedule
+        connection.ScheduledAt = due;
+        _timers.Enqueue(connection, due);
     }
-
-    internal void WakeWaiters() => Monitor.PulseAll(Gate);
 
     private ushort PickEphemeralPort()
     {
@@ -110,23 +155,59 @@ public sealed class TcpStack : IDisposable
         throw new NetException((int)NetError.AddressInUse);
     }
 
-    private void Run()
+    private void RunLoop()
+    {
+        while (true)
+        {
+            if (_work.TryTake(out var work, MillisecondsUntilNextTimer()))
+                work();
+            else if (_work.IsCompleted)
+                return;
+            RunDueTimers();
+        }
+    }
+
+    private int MillisecondsUntilNextTimer()
+    {
+        if (!_timers.TryPeek(out _, out long due)) return Timeout.Infinite;
+        return (int)Math.Clamp(due - Environment.TickCount64, 0, int.MaxValue);
+    }
+
+    private void RunDueTimers()
+    {
+        long now = Environment.TickCount64;
+        while (_timers.TryPeek(out var connection, out long due) && due <= now)
+        {
+            _timers.Dequeue();
+            if (due != connection.ScheduledAt) continue; // superseded by an earlier wake-up
+            connection.ScheduledAt = long.MaxValue;
+            // A connection that has been forgotten (closed) gets no more ticks.
+            if (IsShutDown || !_connections.TryGetValue(connection.Key, out var live) || live != connection) continue;
+            connection.OnTick(now);
+            ScheduleTimer(connection); // its deadlines may have moved
+        }
+    }
+
+    // The only other thread: pulls packets off the link and hands them to the loop.
+    private void RunReader()
     {
         while (!_disposed)
         {
-            bool received = _link.TryReceive(TickMs, out var packet, out var from);
-            lock (Gate)
+            if (!_link.TryReceive(ReaderPollMs, out var packet, out var from)) continue;
+            try
             {
-                if (received) OnPacket(packet, from);
-                long now = Environment.TickCount64;
-                foreach (var connection in _connections.Values.ToList())
-                    connection.OnTick(now);
+                Post(() => OnPacket(packet, from));
+            }
+            catch (ObjectDisposedException)
+            {
+                return;
             }
         }
     }
 
     private void OnPacket(byte[] packet, IpEndpoint from)
     {
+        if (IsShutDown) return;
         // A bad checksum is dropped silently, like a lost packet; the sender will retransmit.
         if (!TcpSegment.TryParse(packet, from.Address, LocalHost.Address, out var segment)) return;
 
@@ -169,11 +250,28 @@ public sealed class TcpStack : IDisposable
     internal void SendReset(ConnectionKey key, SeqNum sequence, SeqNum acknowledgment, TcpFlags flags) =>
         Send(new TcpSegment(key.LocalPort, key.RemotePort, sequence, acknowledgment, flags, 0, null, []), key.RemoteHost);
 
+    // The last thing the loop does: release everyone still waiting on this stack.
+    private void Shutdown()
+    {
+        IsShutDown = true;
+        foreach (var listener in _listeners.Values.ToList()) listener.Close();
+        foreach (var connection in _connections.Values.ToList()) connection.OnStackShutdown();
+    }
+
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
-        _loop.Join();
+        try
+        {
+            Post(Shutdown);
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        _work.CompleteAdding(); // the loop finishes what's queued, then exits
+        _reader.Join();
+        if (Thread.CurrentThread != _loop) _loop.Join();
         _link.Dispose();
     }
 }

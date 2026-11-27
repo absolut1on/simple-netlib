@@ -4,8 +4,9 @@ using static SimpleTcp.TcpStack;
 namespace SimpleTcp;
 
 /// <summary>
-/// One TCP connection and its control block (RFC 9293 3.3.1). Public members take the stack's
-/// Gate; everything internal or private runs with it already held.
+/// One TCP connection and its control block (RFC 9293 3.3.1). All state lives on the stack's
+/// event-loop thread: public members post work to the loop and wait for the result, and
+/// everything internal or private runs on the loop.
 /// </summary>
 public sealed class TcpConnection
 {
@@ -56,8 +57,39 @@ public sealed class TcpConnection
     private SeqNum? _timedEnd;
     private long _timedAt;
 
+    // Callers waiting on the loop: Connect for the handshake, Receive for data, Send for buffer space.
+    private TaskCompletionSource? _established;
+    private readonly List<PendingReceive> _receivers = [];
+    private readonly List<PendingSend> _senders = [];
+
+    private sealed class PendingReceive(int maxBytes)
+    {
+        public int MaxBytes { get; } = maxBytes;
+        public TaskCompletionSource<byte[]> Done { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    private sealed class PendingSend(byte[] data)
+    {
+        public byte[] Data { get; } = data;
+        public int Queued { get; set; }
+        public TaskCompletionSource Done { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
     internal ConnectionKey Key { get; }
     internal NetError? Error { get; private set; }
+
+    /// <summary>The time this connection is in the stack's timer queue for (MaxValue = not queued).</summary>
+    internal long ScheduledAt { get; set; } = long.MaxValue;
+
+    /// <summary>
+    /// When this connection next needs the loop's attention: retransmit, probe, or end of TIME-WAIT.
+    /// (A closed connection may still have one queued; the loop skips connections it has forgotten.)
+    /// </summary>
+    internal long NextDeadline =>
+        _state == TcpState.TimeWait ? _timeWaitUntil : Math.Min(_retransmitAt, _probeAt);
+
+    /// <summary>Completes when an active open is established, or fails with why it didn't.</summary>
+    internal Task Established => _established!.Task;
 
     public TcpState State => _state;
     public ushort LocalPort => Key.LocalPort;
@@ -92,31 +124,16 @@ public sealed class TcpConnection
     /// </summary>
     public void Send(ReadOnlySpan<byte> data, int timeoutMs = Timeout.Infinite)
     {
-        lock (_stack.Gate)
+        var request = new PendingSend(data.ToArray());
+        _stack.Post(() =>
         {
-            long deadline = timeoutMs < 0 ? long.MaxValue : Environment.TickCount64 + timeoutMs;
-            int queued = 0;
-            while (true)
-            {
-                if (Error is { } error) throw new NetException((int)error);
-                if (_state is not (TcpState.Established or TcpState.CloseWait))
-                    throw new InvalidOperationException($"Cannot send in state {_state}.");
-
-                int room = _stack.Settings.SendBufferSize - _sendBuffer.Count;
-                int take = Math.Min(room, data.Length - queued);
-                if (take > 0)
-                {
-                    _sendBuffer.Append(data.Slice(queued, take));
-                    queued += take;
-                    TrySend();
-                }
-                if (queued == data.Length) return;
-
-                int left = timeoutMs < 0 ? -1 : (int)Math.Max(0, deadline - Environment.TickCount64);
-                _stack.WaitUntil(() => _sendBuffer.Count < _stack.Settings.SendBufferSize || Error is not null
-                    || _state is not (TcpState.Established or TcpState.CloseWait), left);
-            }
-        }
+            _senders.Add(request);
+            ServeSenders();
+        });
+        // Out of time: withdraw the request on the loop, so its state can't change under us.
+        if (!Completes(request.Done.Task, timeoutMs))
+            _stack.Post(() => Withdraw(_senders, request, request.Done));
+        request.Done.Task.GetAwaiter().GetResult();
     }
 
     /// <summary>
@@ -126,18 +143,102 @@ public sealed class TcpConnection
     public int Receive(Span<byte> buffer, int timeoutMs)
     {
         if (buffer.IsEmpty) return 0;
-        lock (_stack.Gate)
+        var request = new PendingReceive(buffer.Length);
+        _stack.Post(() =>
         {
-            _stack.WaitUntil(() => _receiveBuffer.Count > 0 || _peerFinReceived || Error is not null, timeoutMs);
+            _receivers.Add(request);
+            ServeReceivers();
+        });
+        // Out of time: withdraw on the loop. If data arrived at the same moment, we still get it.
+        if (!Completes(request.Done.Task, timeoutMs))
+            _stack.Post(() => Withdraw(_receivers, request, request.Done));
+        byte[] data = request.Done.Task.GetAwaiter().GetResult();
+        data.CopyTo(buffer);
+        return data.Length;
+    }
+
+    private static void Withdraw<T>(List<T> waiting, T request, TaskCompletionSource<byte[]> done)
+    {
+        if (waiting.Remove(request)) done.TrySetException(new NetException((int)NetError.TimedOut));
+    }
+
+    private static void Withdraw<T>(List<T> waiting, T request, TaskCompletionSource done)
+    {
+        if (waiting.Remove(request)) done.TrySetException(new NetException((int)NetError.TimedOut));
+    }
+
+    // Hands buffered data (or end of stream, or an error) to waiting receivers, oldest first.
+    private void ServeReceivers()
+    {
+        while (_receivers.Count > 0)
+        {
+            var request = _receivers[0];
             if (_receiveBuffer.Count > 0)
             {
-                int read = _receiveBuffer.Read(buffer);
+                var data = new byte[Math.Min(request.MaxBytes, _receiveBuffer.Count)];
+                _receiveBuffer.Read(data);
+                _receivers.RemoveAt(0);
+                request.Done.TrySetResult(data);
                 MaybeAnnounceWindow();
-                return read;
             }
-            if (Error is { } error) throw new NetException((int)error);
-            return 0;
+            else if (_stack.IsShutDown) Release(request.Done, new ObjectDisposedException(nameof(TcpStack)));
+            else if (Error is { } error) Release(request.Done, new NetException((int)error));
+            else if (_peerFinReceived) Release(request.Done, null); // end of stream: 0 bytes
+            else return; // nothing yet; keep waiting
         }
+
+        void Release(TaskCompletionSource<byte[]> done, Exception? failure)
+        {
+            _receivers.RemoveAt(0);
+            if (failure is null) done.TrySetResult([]);
+            else done.TrySetException(failure);
+        }
+    }
+
+    // Moves waiting senders' bytes into the send buffer as space frees up, oldest first.
+    private void ServeSenders()
+    {
+        while (_senders.Count > 0)
+        {
+            var request = _senders[0];
+            Exception? failure =
+                _stack.IsShutDown ? new ObjectDisposedException(nameof(TcpStack))
+                : Error is { } error ? new NetException((int)error)
+                : _state is not (TcpState.Established or TcpState.CloseWait)
+                    ? new InvalidOperationException($"Cannot send in state {_state}.")
+                : null;
+            if (failure is not null)
+            {
+                _senders.RemoveAt(0);
+                request.Done.TrySetException(failure);
+                continue;
+            }
+
+            int take = Math.Min(_stack.Settings.SendBufferSize - _sendBuffer.Count, request.Data.Length - request.Queued);
+            if (take > 0)
+            {
+                _sendBuffer.Append(request.Data.AsSpan(request.Queued, take));
+                request.Queued += take;
+                TrySend();
+            }
+            if (request.Queued < request.Data.Length) return; // the buffer is full; wait for ACKs
+
+            _senders.RemoveAt(0);
+            request.Done.TrySetResult();
+        }
+    }
+
+    private void WakeWaiters()
+    {
+        ServeReceivers();
+        ServeSenders();
+    }
+
+    // The stack is being disposed: release everyone waiting on this connection.
+    internal void OnStackShutdown()
+    {
+        _established?.TrySetException(new ObjectDisposedException(nameof(TcpStack)));
+        WakeWaiters();
     }
 
     // Reading freed space. Tell the peer, but only once the window has grown by at least
@@ -153,32 +254,38 @@ public sealed class TcpConnection
 
     /// <summary>
     /// Graceful close: no more sending from our side. Queued data is still delivered, then our FIN.
-    /// Receiving keeps working until the peer closes too. Returns without waiting.
+    /// Receiving keeps working until the peer closes too. Returns without waiting for the peer.
     /// </summary>
-    public void Close()
+    public void Close() => OnLoopUnlessDisposed(() =>
     {
-        lock (_stack.Gate)
+        switch (_state)
         {
-            switch (_state)
-            {
-                case TcpState.Established: _state = TcpState.FinWait1; break;
-                case TcpState.CloseWait: _state = TcpState.LastAck; break;
-                default: return; // already closing or closed
-            }
-            _finSeq = _sndUna + _sendBuffer.Count;
-            TrySend();
+            case TcpState.Established: _state = TcpState.FinWait1; break;
+            case TcpState.CloseWait: _state = TcpState.LastAck; break;
+            default: return; // already closing or closed
         }
-    }
+        _finSeq = _sndUna + _sendBuffer.Count;
+        TrySend();
+    });
 
     /// <summary>Hard close: tell the peer with a RST and drop everything, sent or not.</summary>
-    public void Abort()
+    public void Abort() => OnLoopUnlessDisposed(() =>
     {
-        lock (_stack.Gate)
+        if (_state == TcpState.Closed) return;
+        if (_state != TcpState.SynSent)
+            _stack.SendReset(Key, _sndNxt, default, TcpFlags.Rst);
+        Fail(NetError.ConnectionAborted);
+    });
+
+    // Closing a connection whose stack is already gone is a no-op: the stack closed it on the way out.
+    private void OnLoopUnlessDisposed(Action action)
+    {
+        try
         {
-            if (_state == TcpState.Closed) return;
-            if (_state != TcpState.SynSent)
-                _stack.SendReset(Key, _sndNxt, default, TcpFlags.Rst);
-            Fail(NetError.ConnectionAborted);
+            _stack.Invoke(action);
+        }
+        catch (ObjectDisposedException)
+        {
         }
     }
 
@@ -186,6 +293,7 @@ public sealed class TcpConnection
 
     internal void OpenActive()
     {
+        _established = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         StartSequenceSpace();
         _state = TcpState.SynSent;
         SendSyn();
@@ -223,7 +331,7 @@ public sealed class TcpConnection
         OnProgress(segment.Acknowledgment);
         SetSendWindow(segment);
         _state = TcpState.Established;
-        _stack.WakeWaiters();
+        _established?.TrySetResult();
     }
 
     // ---- Incoming segments (RFC 9293 3.10.7) ----
@@ -339,7 +447,7 @@ public sealed class TcpConnection
                 OnProgress(segment.Acknowledgment);
                 if (_congestion.OnNewAck(acked, segment.Acknowledgment, _sndMax - _sndUna))
                     RetransmitFirst();
-                _stack.WakeWaiters(); // a blocked Send may have room now
+                ServeSenders(); // a waiting Send may have room now
             }
             else if (duplicate && _congestion.OnDuplicateAck(_sndMax - _sndUna, _sndMax))
             {
@@ -399,12 +507,14 @@ public sealed class TcpConnection
         {
             _receiveBuffer.Append(ready);
             _rcvNxt += ready.Length;
-            _stack.WakeWaiters();
         }
         // Either a new cumulative ACK, or, if this segment came after a gap, a duplicate ACK
         // that tells the sender what's still missing.
         SendAck();
         TryTakePeerFin(); // a FIN that was waiting for this data
+        // Hand the data to waiting receivers only now, after our ACK: reading may announce a bigger
+        // window, and that update must come after the ACK, not be followed by an identical one.
+        ServeReceivers();
         return fits;
     }
 
@@ -422,7 +532,7 @@ public sealed class TcpConnection
             case TcpState.FinWait1: _state = TcpState.Closing; break; // our FIN isn't ACKed yet
             case TcpState.FinWait2: EnterTimeWait(); break;
         }
-        _stack.WakeWaiters(); // Receive can now return 0
+        ServeReceivers(); // Receive can now return 0
         return true;
     }
 
@@ -480,6 +590,7 @@ public sealed class TcpConnection
             {
                 _probeIntervalMs = _rto.RtoMs;
                 _probeAt = Environment.TickCount64 + _probeIntervalMs;
+                _stack.ScheduleTimer(this);
             }
         }
         else
@@ -518,7 +629,11 @@ public sealed class TcpConnection
         _timedAt = Environment.TickCount64;
     }
 
-    private void ArmTimer() => _retransmitAt = Environment.TickCount64 + _rto.RtoMs;
+    private void ArmTimer()
+    {
+        _retransmitAt = Environment.TickCount64 + _rto.RtoMs;
+        _stack.ScheduleTimer(this);
+    }
 
     private void StopTimer() => _retransmitAt = long.MaxValue;
 
@@ -542,6 +657,7 @@ public sealed class TcpConnection
         _state = TcpState.TimeWait;
         StopTimer();
         _timeWaitUntil = Environment.TickCount64 + _stack.Settings.TimeWaitMs;
+        _stack.ScheduleTimer(this);
     }
 
     internal void OnTick(long now)
@@ -620,12 +736,13 @@ public sealed class TcpConnection
     {
         _state = TcpState.Closed;
         Forget();
-        _stack.WakeWaiters();
+        WakeWaiters();
     }
 
     internal void Fail(NetError error)
     {
         Error = error;
+        _established?.TrySetException(new NetException((int)error));
         Finish();
     }
 }

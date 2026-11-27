@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using SimpleNetSockets;
 
 namespace SimpleTcp;
@@ -6,8 +7,8 @@ namespace SimpleTcp;
 public sealed class TcpServer : IDisposable
 {
     private readonly TcpStack _stack;
-    private readonly Queue<TcpConnection> _ready = new();
-    private bool _closed;
+    // Filled by the loop thread; Accept takes from any thread. Closed (CompleteAdding) only by the loop.
+    private readonly BlockingCollection<TcpConnection> _ready = new();
 
     public ushort Port { get; }
 
@@ -17,34 +18,41 @@ public sealed class TcpServer : IDisposable
         Port = port;
     }
 
-    /// <summary>Waits for the next established connection. -1 waits forever. Throws TimedOut.</summary>
+    /// <summary>
+    /// Waits for the next established connection. -1 waits forever. Throws TimedOut, or
+    /// ObjectDisposedException once the listener or its stack is closed.
+    /// </summary>
     public TcpConnection Accept(int timeoutMs)
     {
-        lock (_stack.Gate)
-        {
-            _stack.WaitUntil(() => _ready.Count > 0 || _closed, timeoutMs);
-            ObjectDisposedException.ThrowIf(_closed, this);
-            return _ready.Dequeue();
-        }
+        if (_ready.TryTake(out var connection, timeoutMs)) return connection;
+        ObjectDisposedException.ThrowIf(_ready.IsAddingCompleted, this);
+        throw new NetException((int)NetError.TimedOut);
     }
 
-    // Called with Gate held, when a passive open reaches Established.
+    // Loop thread: a passive open reached Established.
     internal void Enqueue(TcpConnection connection)
     {
         // shortcut: connections still mid-handshake when the listener closes are left to time out.
-        if (_closed) return;
-        _ready.Enqueue(connection);
-        _stack.WakeWaiters();
+        if (!_ready.IsAddingCompleted) _ready.Add(connection);
+    }
+
+    // Loop thread.
+    internal void Close()
+    {
+        if (_ready.IsAddingCompleted) return;
+        _ready.CompleteAdding(); // releases any Accept that's waiting
+        _stack.StopListening(this);
     }
 
     public void Dispose()
     {
-        lock (_stack.Gate)
+        try
         {
-            if (_closed) return;
-            _closed = true;
-            _stack.StopListening(this);
-            _stack.WakeWaiters();
+            _stack.Invoke(Close);
+        }
+        catch (ObjectDisposedException)
+        {
+            // The stack is gone, and it closed every listener on its way out.
         }
     }
 }
