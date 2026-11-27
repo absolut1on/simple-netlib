@@ -52,6 +52,21 @@ public class HandshakeTests
     }
 
     [Test]
+    public void Ephemeral_ports_start_at_a_random_place()
+    {
+        // RFC 6056: a fixed starting port makes a new stack reuse the 4-tuples of the last one,
+        // which a peer may still hold in TIME-WAIT.
+        var firstPorts = Enumerable.Range(0, 5).Select(_ =>
+        {
+            var network = new InMemoryNetwork();
+            Stack(network, ServerHost).Listen(80);
+            return Stack(network, ClientHost).Connect(ServerHost, 80, 5000).LocalPort;
+        }).ToList();
+
+        Assert.That(firstPorts.Distinct().Count(), Is.GreaterThan(1));
+    }
+
+    [Test]
     public void Connecting_to_a_closed_port_is_refused()
     {
         var network = new InMemoryNetwork();

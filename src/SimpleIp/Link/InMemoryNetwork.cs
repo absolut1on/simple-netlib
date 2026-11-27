@@ -1,7 +1,7 @@
 using System.Collections.Concurrent;
 using SimpleNetSockets;
 
-namespace SimpleTcp;
+namespace SimpleIp;
 
 /// <summary>A pretend network of in-memory links, so TCP can be tested without raw sockets or Administrator.</summary>
 public sealed class InMemoryNetwork

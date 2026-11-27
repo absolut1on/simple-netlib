@@ -18,7 +18,9 @@ public sealed class TcpStack : IDisposable
     private readonly Dictionary<ConnectionKey, TcpConnection> _connections = new();
     private readonly Thread _loop;
     private volatile bool _disposed;
-    private ushort _nextEphemeralPort = FirstEphemeralPort;
+    // Start somewhere random (RFC 6056), so a new stack doesn't reuse the last one's 4-tuples,
+    // which a peer may still hold in TIME-WAIT.
+    private ushort _nextEphemeralPort = (ushort)Random.Shared.Next(FirstEphemeralPort, ushort.MaxValue + 1);
 
     internal TcpSettings Settings { get; }
 

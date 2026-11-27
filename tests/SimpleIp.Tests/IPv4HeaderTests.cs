@@ -1,7 +1,6 @@
 using SimpleNetSockets;
-using SimpleUdp;
 
-namespace SimpleUdp.Tests;
+namespace SimpleIp.Tests;
 
 // Raw sockets hand us the IPv4 header in front of every packet; we only need to read it.
 public class IPv4HeaderTests

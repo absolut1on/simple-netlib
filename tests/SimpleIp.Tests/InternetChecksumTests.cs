@@ -1,7 +1,6 @@
 using SimpleNetSockets;
-using SimpleUdp;
 
-namespace SimpleUdp.Tests;
+namespace SimpleIp.Tests;
 
 public class InternetChecksumTests
 {

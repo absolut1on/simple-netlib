@@ -1,7 +1,7 @@
 using System.Buffers.Binary;
 using SimpleNetSockets;
 
-namespace SimpleUdp;
+namespace SimpleIp;
 
 /// <summary>The fields we need from an IPv4 header (RFC 791). Read-only: Windows builds the header on send.</summary>
 public readonly record struct IPv4Header(int HeaderLength, int TotalLength, byte Protocol, IPv4Address Source, IPv4Address Destination)

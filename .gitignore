@@ -482,3 +482,7 @@ $RECYCLE.BIN/
 
 # Vim temporary swap files
 *.swp
+
+# Linux (WSL) build output, kept apart from the Windows one by Directory.Build.props
+bin-linux/
+obj-linux/

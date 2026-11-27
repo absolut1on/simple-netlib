@@ -1,0 +1,13 @@
+<Project>
+  <!-- Windows and WSL build this same folder. Keep their outputs apart so neither overwrites
+       the other's restore files and binaries. -->
+  <PropertyGroup Condition="'$(OS)' != 'Windows_NT'">
+    <BaseIntermediateOutputPath>obj-linux/</BaseIntermediateOutputPath>
+    <BaseOutputPath>bin-linux/</BaseOutputPath>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <!-- Never compile the other OS's generated files. -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);bin/**;obj/**;bin-linux/**;obj-linux/**</DefaultItemExcludes>
+  </PropertyGroup>
+</Project>

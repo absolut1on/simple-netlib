@@ -1,34 +1,39 @@
 # simple-netlib
 
-A TCP/IP stack written from scratch in C#. It doesn't use `System.Net` or any networking library;
-the only thing underneath is Windows itself (`ws2_32.dll`), called through hand-written P/Invoke.
+A TCP/IP stack written from scratch in C#. It doesn't use `System.Net` or any networking library.
+Below our code there is only the operating system, called through hand-written P/Invoke:
+`ws2_32.dll` on Windows, `libc` on Linux.
 
-It is three libraries stacked on top of each other:
+It runs two ways:
 
 ```
- ┌──────────────────────────────────────────────────────────────┐
- │  SimpleTcp          TcpStack · TcpServer · TcpConnection     │  handshake, retransmission, flow and
- │                     TcpStream (a System.IO.Stream)           │  congestion control, graceful close
- ├──────────────────────────────────────────────────────────────┤
- │  SimpleUdp          UdpSocket                                │  our own UDP header + checksum
- ├──────────────────────────────────────────────────────────────┤
- │  SimpleNetSockets   NetSocket · IPv4Address · IpEndpoint     │  hand-written Winsock bindings
- ├──────────────────────────────────────────────────────────────┤
- │  Windows            ws2_32.dll (raw IP sockets)              │
- └──────────────────────────────────────────────────────────────┘
+        On Linux (WSL2) — the real thing                 On Windows — a workaround
+ ┌────────────────────────────────────────┐   ┌────────────────────────────────────────┐
+ │ SimpleTcp   TcpStack · TcpConnection   │   │ SimpleTcp   TcpStack · TcpConnection   │
+ │             TcpStream                  │   │             TcpStream                  │
+ │    │ IpLink                            │   │    │ UdpLink: each segment in a datagram│
+ │ SimpleUdp   UdpLayer · UdpPort         │   │ SimpleUdp   UdpSocket                  │
+ │    │                                   │   │    │                                   │
+ │ SimpleIp    IpStack: IPv4, ICMP (ping) │   │ SimpleNetSockets  raw Winsock sockets  │
+ │    │ TunDevice                         │   │    │                                   │
+ │ Linux       /dev/net/tun (libc)        │   │ Windows     ws2_32.dll                 │
+ └────────────────────────────────────────┘   └────────────────────────────────────────┘
+   Talks to real Linux: ping, nc, curl           Talks only to itself
 ```
 
-Every header, checksum, sequence number, timer and state transition above Windows is our code.
-It's a learning project: the point is to see exactly how TCP works by building every piece of it.
+On Linux every header from IPv4 upward is ours: IP, ICMP, UDP and TCP. `ping`, `nc` and `curl`
+talk to it. On Windows, TCP rides inside our own UDP, because Windows won't let programs send raw
+TCP. It's a learning project: the point is to see exactly how TCP/IP works by building every piece.
 
 ## Contents
 
-- [Why does TCP sit on top of UDP?](#why-does-tcp-sit-on-top-of-udp)
+- [Why two ways?](#why-two-ways)
 - [Requirements](#requirements)
 - [Quick start](#quick-start)
 - [Using it](#using-it)
 - [How it works](#how-it-works)
-  - [SimpleNetSockets](#simplenetsockets-talking-to-windows)
+  - [SimpleNetSockets](#simplenetsockets-windows-sockets)
+  - [SimpleIp](#simpleip-our-own-ip-and-the-tun-device)
   - [SimpleUdp](#simpleudp-our-own-udp)
   - [SimpleTcp](#simpletcp-our-own-tcp)
 - [How it was built](#how-it-was-built)
@@ -36,41 +41,65 @@ It's a learning project: the point is to see exactly how TCP works by building e
 - [Limitations](#limitations)
 - [References](#references)
 
-## Why does TCP sit on top of UDP?
+## Why two ways?
 
-Normally TCP and UDP are siblings, both sitting directly on IP. Here TCP rides *inside* UDP, because
-of one Windows rule: since Windows XP SP2, **raw sockets may not send TCP packets**. UDP over raw
-sockets is still allowed.
+**Windows** won't let raw sockets send TCP packets (since Windows XP SP2), though UDP is still allowed.
+So on Windows our TCP segments travel as the payload of our own UDP datagrams. In Wireshark you see
+UDP packets with TCP segments inside them, and only our TCP can talk to our TCP.
 
-So SimpleUdp builds real UDP datagrams and sends them as raw IP packets. SimpleTcp builds real TCP
-segments (proper header, checksum and all) and carries each one as the payload of one of our
-UDP datagrams. In Wireshark you'll see UDP packets with TCP segments inside them.
-
-The cost: real TCP programs (`curl`, a browser) can't talk to our TCP. Our TCP only talks to our TCP.
+**Linux** has **TUN devices**: virtual network cards whose other end is a program. We create `tun0`,
+give the kernel `10.0.0.1`, and our stack answers as `10.0.0.2`. The kernel routes every packet for
+`10.0.0.2` into our process as raw bytes, and sends on whatever we write back. The kernel doesn't own
+`10.0.0.2`, so its own TCP never interferes. That means our IPv4, ICMP, UDP and TCP talk to
+the **real** Linux TCP/IP stack and its tools.
 
 ## Requirements
 
-- Windows (the bottom layer calls `ws2_32.dll`).
-- .NET 9 SDK.
-- **Administrator** for anything that touches the real network. Raw sockets need it.
-  Everything else, including almost all of the TCP tests, runs without it (see
-  [testing without Administrator](#testing-without-administrator)).
+- .NET 9 SDK (on Windows, and inside WSL for the Linux side).
+- **Linux side**: WSL2 (or any Linux) with `/dev/net/tun`, plus `ip`, `nc` (OpenBSD netcat),
+  `curl` and `tcpdump` for checking. Creating `tun0` needs root once; after that your user opens
+  it without root.
+- **Windows side**: **Administrator** for anything that uses raw sockets.
+
+Everything else (most of the tests) runs anywhere, without root or Administrator.
 
 ## Quick start
 
 ```powershell
 cd simple-netlib
 dotnet build
-dotnet test                              # 186 tests; the 15 that need Administrator are skipped
+dotnet test       # on Windows: Linux-only and Administrator-only tests are skipped
 ```
 
-From an **Administrator** terminal, run the tests that use real sockets:
+### Linux (WSL)
+
+Create `tun0` once (it disappears when WSL restarts). Inside WSL:
+
+```bash
+sudo bash scripts/tun-up.sh     # kernel 10.0.0.1, our stack 10.0.0.2, owned by your user
+```
+
+Then run the tests. The Winsock tests are Windows-only, so filter them out:
+
+```bash
+dotnet test tests/SimpleIp.Tests
+dotnet test tests/SimpleUdp.Tests --filter 'Category!=Admin'
+dotnet test tests/SimpleTcp.Tests --filter 'Category!=Admin'
+```
+
+Windows and WSL can build this same folder: Linux builds go to `bin-linux/` and `obj-linux/`
+(see `Directory.Build.props`), so neither overwrites the other. `sudo bash scripts/tun-down.sh`
+removes `tun0`.
+
+### Windows
+
+From an **Administrator** terminal, run the tests that use real raw sockets:
 
 ```powershell
 dotnet test --filter Category=Admin
 ```
 
-Then try the echo demo, also as Administrator, in two terminals:
+Then the echo demo, also as Administrator, in two terminals:
 
 ```powershell
 dotnet run --project src/SimpleTcp.Demo -- server 9000
@@ -81,39 +110,44 @@ dotnet run --project src/SimpleTcp.Demo -- client 9000
 ```
 
 Type lines in the client and they come back from the server. An empty line closes the connection.
-The demo uses 127.0.0.1 only. `9000` is the UDP port the server's stack listens on; inside it, the
-echo service is on TCP port 7.
 
 ## Using it
 
-### TCP
-
-A `TcpStack` is one host. It owns a link (how packets get in and out) and runs one background thread
-for incoming segments and timers.
+### The Linux stack
 
 ```csharp
+using SimpleIp;
 using SimpleNetSockets;
 using SimpleTcp;
+using SimpleUdp;
 
-// Server: a stack on UDP 127.0.0.1:9000, listening on TCP port 80.
-using var serverStack = new TcpStack(new UdpLink(new IpEndpoint(IPv4Address.Loopback, 9000)));
-using var listener = serverStack.Listen(80);
-
-// Client: a stack on any free UDP port, connecting to that server.
-using var clientStack = new TcpStack(new UdpLink(new IpEndpoint(IPv4Address.Loopback, 0)));
-TcpConnection client = clientStack.Connect(serverStack.LocalHost, 80, timeoutMs: 5000);
-TcpConnection server = listener.Accept(timeoutMs: 5000);
-
-client.Send("hello"u8);                          // blocks only if the send buffer is full
-var buffer = new byte[1024];
-int n = server.Receive(buffer, timeoutMs: 5000); // waits for at least one byte; 0 = peer closed
-
-client.Close();   // graceful: queued data goes first, then FIN
-server.Abort();   // or hard: send RST and drop everything
+using var ip  = new IpStack(TunDevice.Open("tun0"), IPv4Address.Parse("10.0.0.2")); // answers ping
+var udp       = new UdpLayer(ip);
+using var tcp = new TcpStack(new IpLink(ip, IpProtocol.Tcp));
 ```
 
-A remote host is a link endpoint (IP **and UDP port**, because TCP rides on UDP), and the TCP port is
-separate. `stack.LocalHost` is what other stacks connect to.
+- **ICMP**: once the `IpStack` exists, `ping 10.0.0.2` gets replies.
+- **UDP**: `udp.Bind(7000)` gives a `UdpPort` with `SendTo`, `Receive` and `ReceiveTimeoutMs`.
+  `Bind(0)` picks a free port. Try it with `echo hi | nc -u 10.0.0.2 7000`.
+- **TCP**: `tcp.Listen(80)`, then `Accept`; or `tcp.Connect(new IpEndpoint(IPv4Address.Parse("10.0.0.1"), 0), 9000, 5000)`.
+  At the IP level a host is just an address, so remote hosts here have port 0; the TCP port is the
+  separate argument. Try `nc 10.0.0.2 80` or `curl http://10.0.0.2/` against a listener.
+
+### TCP (both ways)
+
+`TcpStack` works the same whichever link it sits on.
+
+```csharp
+using var listener = server.Listen(80);
+TcpConnection client = clientStack.Connect(server.LocalHost, 80, timeoutMs: 5000);
+TcpConnection conn   = listener.Accept(timeoutMs: 5000);
+
+client.Send("hello"u8);                          // blocks only if the send buffer is full
+int n = conn.Receive(buffer, timeoutMs: 5000);   // waits for at least one byte; 0 = peer closed
+
+client.Close();   // graceful: queued data goes first, then FIN
+conn.Abort();     // or hard: send RST and drop everything
+```
 
 As a `Stream`, so the standard readers and writers work:
 
@@ -128,8 +162,8 @@ string? reply = reader.ReadLine();               // null once the peer closes
 
 `TcpStream` supports `ReadTimeout` and `WriteTimeout`. It can't seek.
 
-**Timeouts**: `-1` (`Timeout.Infinite`) waits forever. Running out of time throws
-`NetException` with `NetError.TimedOut`.
+**Timeouts**: `-1` (`Timeout.Infinite`) waits forever. Running out of time throws `NetException`
+with `NetError.TimedOut`. (The UDP sockets use `0` for "forever", like Winsock.)
 
 **Settings**: pass a `TcpSettings` to the stack. Defaults follow the RFCs:
 
@@ -143,64 +177,36 @@ string? reply = reader.ReadLine();               // null once the peer closes
 | `SendBufferSize` | 65536 | How much `Send` queues before it blocks |
 | `TimeWaitMs` | 60000 | How long TIME-WAIT lasts (Linux uses 60 s; the RFC says 4 min) |
 
-### Testing without Administrator
-
-`TcpStack` takes any `ILink`, so it can run on an in-memory network instead of real sockets:
+### The Windows stack
 
 ```csharp
-var network = new InMemoryNetwork();
-var a = new TcpStack(network.Attach(new IpEndpoint(IPv4Address.Parse("10.0.0.1"), 1)));
-var b = new TcpStack(network.Attach(new IpEndpoint(IPv4Address.Parse("10.0.0.2"), 1)));
+using var serverStack = new TcpStack(new UdpLink(new IpEndpoint(IPv4Address.Loopback, 9000))); // Administrator
+using var clientStack = new TcpStack(new UdpLink(new IpEndpoint(IPv4Address.Loopback, 0)));
 ```
 
-To test against a bad network, wrap a link in `LossyLink`. It drops, duplicates and delays
-(and so reorders) what it receives, driven by a seed so a failing run can be replayed exactly:
+A remote host is a UDP endpoint (IP **and** UDP port), because TCP rides on UDP. `UdpSocket` and
+`NetSocket` can also be used directly; see [SimpleNetSockets](#simplenetsockets-windows-sockets).
+
+### Testing without root or Administrator
+
+Every layer runs in memory:
+
+| Piece | What it is |
+|---|---|
+| `QueuePacketDevice` | A fake TUN device: `Inject` a packet as if the kernel sent it, `NextWritten` to see replies |
+| `PacketWire.Create()` | Two packet devices joined like a cable, so two `IpStack`s can talk |
+| `InMemoryNetwork` | Links for `TcpStack` that pass packets through in-memory queues |
+| `LossyLink` | Wraps any link and drops, duplicates and delays (so reorders) what it receives, reproducibly from a seed |
 
 ```csharp
 var faults = new LinkFaults(Seed: 42, DropRate: 0.1, DuplicateRate: 0.05, MaxDelayMs: 10);
 var lossy = new TcpStack(new LossyLink(network.Attach(host), faults));
 ```
 
-### UDP
-
-```csharp
-using SimpleUdp;
-
-using var server = new UdpSocket(new IpEndpoint(IPv4Address.Loopback, 9000)); // needs Administrator
-using var client = new UdpSocket(new IpEndpoint(IPv4Address.Loopback, 0));   // port 0 = pick one
-
-client.SendTo("ping"u8, server.LocalEndpoint);
-server.ReceiveTimeoutMs = 2000;                       // 0 = wait forever
-byte[] payload = server.Receive(out IpEndpoint from);
-```
-
-A `UdpSocket` must be bound to a specific address, not `0.0.0.0`. The address goes into every
-checksum and picks the interface we listen on.
-
-The pure packet helpers need no sockets: `UdpPacket.Build` / `TryParse`, `UdpHeader`,
-`IPv4Header.TryParse` and `InternetChecksum`.
-
-### Sockets
-
-`NetSocket` is a thin wrapper over a Winsock socket:
-
-```csharp
-using var udp = NetSocket.Udp();                    // Windows builds the UDP header
-using var raw = NetSocket.Raw(NetSocket.ProtocolUdp); // we build it; needs Administrator
-
-udp.Bind(new IpEndpoint(IPv4Address.Loopback, 0));
-udp.SendTo(bytes, destination);
-int n = udp.ReceiveFrom(buffer, out IpEndpoint from);
-raw.SetReceiveAll(true);                            // see every IP packet on the interface
-```
-
-`IPv4Address` (`Parse`, `TryParse`, `GetBytes`, `Loopback`, `Any`) and `IpEndpoint` are value types
-that compare by value, so they work as dictionary keys.
-
 ### Errors
 
 Everything throws `NetException`. Its `Error` property names the cause and `NativeCode` keeps the
-Winsock number:
+Winsock number. The TUN device throws `TunException`, which carries the Linux `Errno`.
 
 | `NetError` | When |
 |---|---|
@@ -213,49 +219,73 @@ Winsock number:
 
 ## How it works
 
-### SimpleNetSockets: talking to Windows
+### SimpleNetSockets: Windows sockets
 
-[`Native/Winsock.cs`](src/SimpleNetSockets/Native/Winsock.cs) declares the handful of `ws2_32.dll`
-functions we need (`WSAStartup`, `socket`, `bind`, `sendto`, `recvfrom`, `setsockopt`, `WSAIoctl`,
-`getsockname`, `closesocket`). It also lays out `sockaddr_in` by hand: family, then port and address
-in **network byte order** (big-endian). Our own byte-swap converts between that and the machine's
-order.
+[`Native/Winsock.cs`](src/SimpleNetSockets/Native/Winsock.cs) declares the `ws2_32.dll` functions we
+need and lays out `sockaddr_in` by hand, with port and address in **network byte order**.
+[`NetSocket`](src/SimpleNetSockets/NetSocket.cs) wraps a socket handle: `Udp()` for a normal datagram
+socket, `Raw(protocol)` for a raw IP socket, plus receive timeouts (`SO_RCVTIMEO`) and receive-all
+mode (`SIO_RCVALL`). [`IPv4Address`](src/SimpleNetSockets/IPv4Address.cs) and `IpEndpoint` are value
+types that compare by value; both platforms use them.
 
-[`NetSocket`](src/SimpleNetSockets/NetSocket.cs) wraps a socket handle: `Udp()` for a normal
-datagram socket, `Raw(protocol)` for a raw IP socket. Every failing call becomes a `NetException`
-built from `GetLastPInvokeError()`. Receive timeouts use `SO_RCVTIMEO`, and receive-all mode is the
-`SIO_RCVALL` ioctl.
+### SimpleIp: our own IP, and the TUN device
+
+**The TUN device** ([`Linux/TunDevice.cs`](src/SimpleIp/Linux/TunDevice.cs)):
+
+1. It calls libc `open("/dev/net/tun")` through our own bindings ([`Linux/Libc.cs`](src/SimpleIp/Linux/Libc.cs)).
+2. The `TUNSETIFF` ioctl attaches it to `tun0`. It passes a hand-built 40-byte `struct ifreq`: the
+   name, then the flags `IFF_TUN | IFF_NO_PI`, meaning "IP packets, no extra prefix".
+3. After that, each `read` is one whole IPv4 packet and each `write` sends one. `poll` gives reads
+   a timeout.
+
+**The stack** ([`IpStack`](src/SimpleIp/IpStack.cs)) runs one thread that reads packets and checks
+each one ([`IPv4Header`](src/SimpleIp/IPv4Header.cs)): version 4, sane lengths, valid header checksum,
+addressed to us, not a fragment. Anything else is dropped silently, as IP does. Good packets go to
+the handler registered for their protocol number, as an `IpPacket` (parsed header plus raw bytes).
+
+- **Sending** ([`IPv4Packet.Build`](src/SimpleIp/IPv4Packet.cs)): a 20-byte header with TTL 64 and
+  Don't Fragment set. The identification stays 0, which RFC 6864 allows when Don't Fragment is set.
+  The header checksum is the RFC 1071 Internet checksum
+  ([`InternetChecksum`](src/SimpleIp/InternetChecksum.cs)), shared with UDP and TCP.
+- **ICMP** ([`Icmp`](src/SimpleIp/Icmp.cs), RFC 792): echo requests are answered with echo replies
+  carrying the same identifier, sequence and data. That's what makes `ping` work. Replies are never
+  answered, so two hosts can't ping-pong forever.
+- **Errors**: `SendUnreachable` sends ICMP "destination unreachable", quoting the offending packet's
+  IP header and first 8 data bytes. UDP uses it for closed ports.
+- **[`IpLink`](src/SimpleIp/Link/IpLink.cs)** lets TCP use the IP stack as its link: each segment is
+  the payload of one IP packet with protocol 6. `TcpStack` itself didn't change at all.
 
 ### SimpleUdp: our own UDP
 
-**Building a datagram** ([`UdpPacket.Build`](src/SimpleUdp/UdpPacket.cs)): an 8-byte header (source
-port, destination port, length, checksum), then the payload. The checksum
-([`InternetChecksum`](src/SimpleUdp/InternetChecksum.cs), RFC 1071) is the one's-complement sum of
-16-bit words over a *pseudo-header* (source IP, destination IP, protocol, length) plus the datagram.
-Including the IPs means a packet delivered to the wrong host fails its checksum. A computed checksum
-of 0 is sent as `0xFFFF`, because 0 means "no checksum" in UDP. TCP reuses the same checksum code.
+**Datagrams** ([`UdpPacket`](src/SimpleUdp/UdpPacket.cs)): an 8-byte header (ports, length, checksum)
+and the payload. The checksum also covers a *pseudo-header* of source IP, destination IP, protocol
+and length, so a packet delivered to the wrong host fails it. A computed checksum of 0 is sent as
+`0xFFFF`, because 0 means "no checksum" in UDP.
 
-**Sending and receiving** ([`UdpSocket`](src/SimpleUdp/UdpSocket.cs)) uses three Windows sockets:
+**On Linux** ([`UdpLayer`](src/SimpleUdp/UdpLayer.cs)): registers for protocol 17 on `IpStack` and
+keeps a port table.
+- A datagram with a bad checksum is dropped.
+- One for an open port joins that port's queue. The queue holds up to 1024 datagrams, like a socket's
+  receive buffer; beyond that, new ones are dropped.
+- One for a closed port gets ICMP **port unreachable** (RFC 1122 4.1.3.1). The interop test checks
+  that the Linux kernel accepts it as valid, using the kernel's own counter for these messages.
+
+**On Windows** ([`UdpSocket`](src/SimpleUdp/UdpSocket.cs)) uses three Windows sockets:
 
 | Socket | Kind | Job |
 |---|---|---|
-| Reservation | normal UDP | Holds our port, so no other program takes it, and so Windows doesn't answer our traffic with ICMP "port unreachable". Never read. |
+| Reservation | normal UDP | Holds our port and stops Windows answering our traffic with ICMP "port unreachable". Never read. |
 | Sender | raw | We hand it our UDP header + payload; Windows adds only the IP header. |
-| Listener | raw + receive-all | Sees every IP packet on the interface. |
-
-For each packet the listener sees, we parse the IPv4 header ourselves
-([`IPv4Header`](src/SimpleUdp/IPv4Header.cs): version, header length, total length, header checksum).
-We keep only UDP packets for our address and port with a valid checksum, and drop everything else.
+| Listener | raw + receive-all | Sees every IP packet on the interface; we parse and filter them ourselves. |
 
 ### SimpleTcp: our own TCP
 
 #### The stack
 
 [`TcpStack`](src/SimpleTcp/TcpStack.cs) runs one background thread. It waits up to 5 ms for a
-packet, handles it, then runs every connection's timers. That 5 ms is also the timer granularity.
-API calls from your threads take the **same lock**, so all connection state is only ever touched
-under it. Blocking calls (`Accept`, `Connect`, `Receive`, a full `Send`) wait with `Monitor.Wait`,
-which releases the lock while waiting.
+packet, handles it, then runs every connection's timers, so timers fire with 5 ms granularity. API
+calls take the **same lock**, so connection state is only touched under it. Blocking calls wait with
+`Monitor.Wait`, which releases the lock while waiting.
 
 An incoming segment is matched by (local port, remote host, remote port):
 
@@ -263,19 +293,19 @@ An incoming segment is matched by (local port, remote host, remote port):
 2. else a listening port → a SYN creates a new connection;
 3. else → reply with RST (unless it was a RST).
 
-Outgoing connections get a local port from 49152–65535. Every connection starts at a random initial
-sequence number.
+Outgoing connections get local ports from 49152–65535, starting at a random one (RFC 6056).
+Starting at a fixed port would make a new stack reuse connections a peer still holds in TIME-WAIT.
+Every connection starts at a random initial sequence number.
 
 #### The wire format
 
-[`TcpSegment`](src/SimpleTcp/TcpSegment.cs) writes and parses the 20-byte header: ports, sequence,
-acknowledgment, data offset, flags, window, checksum. The only option we use is **MSS**. Others,
-such as timestamps, are skipped when parsing. Malformed input (bad checksum, impossible header
-length, option lengths that would loop or overrun) is rejected.
+[`TcpSegment`](src/SimpleTcp/TcpSegment.cs) writes and parses the 20-byte header. The only option we
+use is **MSS**. Others are skipped when parsing: Linux offers SACK, timestamps and window scaling in
+its SYN, and since we never send them back, it falls back to plain TCP. Malformed input (bad
+checksum, impossible header length, bad option lengths) is rejected.
 
-Sequence numbers ([`SeqNum`](src/SimpleTcp/SeqNum.cs)) are 32-bit and wrap around. `a < b` means "a is
-less than half the number space behind b", so comparisons stay correct across the wrap
-(`0xFFFFFFFF < 0` is true).
+Sequence numbers ([`SeqNum`](src/SimpleTcp/SeqNum.cs)) are 32-bit and wrap around. `a < b` means
+"a is less than half the number space behind b", so comparisons stay correct across the wrap.
 
 #### Connection states
 
@@ -307,171 +337,169 @@ order of RFC 9293 (section 3.10):
 
 #### Opening: the 3-way handshake
 
-The client sends SYN (with our MSS), the server answers SYN-ACK, and the client sends ACK. Every
-incoming segment is first checked against our receive window (the four cases in RFC 9293 3.10.7.4).
-A few rules protect against old or forged segments:
+SYN (with our MSS), SYN-ACK, ACK. Every incoming segment is first checked against our receive window
+(the four cases in RFC 9293 3.10.7.4). A few rules protect against old or forged segments:
 
 - A RST is only believed in SYN-SENT if it acknowledges our SYN.
-- A SYN arriving on an open connection gets a *challenge ACK* (RFC 5961), not a reset.
-- If our SYN-ACK was lost and the client resends its SYN, we resend the SYN-ACK at once.
-- If the client's final ACK was lost, the server's resent SYN-ACK makes the client ACK again.
+- A SYN on an open connection gets a *challenge ACK* (RFC 5961), not a reset.
+- If our SYN-ACK was lost, the client's repeated SYN makes us resend it at once.
+- If the client's final ACK was lost, our repeated SYN-ACK makes it ACK again.
 
 #### Sending and receiving data
 
-- `Send` copies into a bounded send buffer. Data goes out in segments of at most the peer's MSS,
-  while unacknowledged bytes stay under **min(peer's window, congestion window)**. The last segment of
-  a write carries PSH.
+- `Send` copies into a bounded send buffer. Data goes out in segments of at most the peer's MSS, while
+  unacknowledged bytes stay under **min(peer's window, congestion window)**. The last segment of a
+  write carries PSH.
 - The peer's window is only updated by segments at least as new as the last one that set it (the
   SND.WL1/WL2 rule), so a delayed old segment can't shrink it.
 - Every in-order segment is ACKed. Bytes we already have are trimmed off overlapping segments.
 - Segments after a gap wait in a [`ReassemblyQueue`](src/SimpleTcp/ReassemblyQueue.cs) and are
-  released in order once the gap fills. Each one triggers a duplicate ACK, which tells the sender
-  what's missing.
+  released in order once it fills. Each one triggers a duplicate ACK, which tells the sender what's
+  missing.
 
 #### Reliability
 
 - **Retransmission timeout** ([`RtoEstimator`](src/SimpleTcp/RtoEstimator.cs), RFC 6298): measure
   round-trip time on one segment at a time, smooth it (SRTT) and track its variation (RTTVAR).
-  The timeout is RTO = SRTT + 4·RTTVAR, kept within the min/max settings. Retransmitted segments are
-  never measured (Karn's rule), and each timeout doubles the RTO.
-- **On timeout**: go back and resend from the oldest unacknowledged byte. We remember the highest
-  byte ever sent, so a late ACK for the originals is still accepted.
+  RTO = SRTT + 4·RTTVAR, kept within the min/max settings. Retransmitted segments are never measured
+  (Karn's rule), and each timeout doubles the RTO.
+- **On timeout**: go back and resend from the oldest unacknowledged byte. We remember the highest byte
+  ever sent, so a late ACK for the originals is still accepted.
 - After `MaxRetries` timeouts in a row with no progress, the connection fails with `TimedOut`.
-- One timer covers whatever is outstanding: SYN, SYN-ACK, data or FIN.
 
 #### Closing
 
 - `Close()` queues our FIN right after the last queued byte. It takes one sequence number, so it is
   retransmitted like data until ACKed.
-- A FIN that arrives ahead of missing data is remembered and only takes effect once the gap fills.
-  After that, `Receive` returns 0.
-- The side that closes first waits in **TIME-WAIT**, so it can re-ACK the peer's FIN if our last ACK
-  was lost. A RST in TIME-WAIT is ignored (RFC 1337).
+- A FIN that arrives ahead of missing data waits until the gap fills. After that, `Receive` returns 0.
+- The side that closes first waits in **TIME-WAIT**, to re-ACK the peer's FIN if our last ACK was
+  lost. A RST in TIME-WAIT is ignored (RFC 1337).
 - `Abort()` sends a RST and closes immediately.
 
 #### Flow control
 
-The receive buffer is bounded, and the window we advertise is its free space. A slow reader shrinks
-the window down to 0, and segments past the window's edge are cut. When reading frees space, we only
-announce it once the window has grown by at least min(buffer/2, MSS). Announcing every few bytes
-would make the sender send tiny segments ("silly window syndrome").
-
-When the peer's window is 0, a **persist timer** probes it with backoff, forever. The probe carries
-sequence number SND.UNA − 1, which is outside the peer's window, so the peer must reply with its
-current window. That's the Linux approach; it uses up no data. `Send` blocks while the send buffer
-is full.
+The receive buffer is bounded, and the window we advertise is its free space. Segments past the
+window's edge are cut. When reading frees space, we only announce it once the window has grown by at
+least min(buffer/2, MSS), to avoid "silly window syndrome". When the peer's window is 0, a
+**persist timer** probes it with backoff, forever. Each probe carries sequence number SND.UNA − 1,
+which forces a reply carrying the current window. `Send` blocks while the send buffer is full.
 
 #### Congestion control
 
-[`CongestionControl`](src/SimpleTcp/CongestionControl.cs) is Reno (RFC 5681), plus NewReno partial ACKs
-(RFC 6582):
+[`CongestionControl`](src/SimpleTcp/CongestionControl.cs) is Reno (RFC 5681), plus NewReno partial
+ACKs (RFC 6582):
 
 - **Initial window**: min(4·MSS, max(2·MSS, 4380 bytes)) (RFC 3390).
-- **Slow start**: +1 MSS per ACK, which doubles the window each round trip, until it reaches `ssthresh`.
+- **Slow start**: +1 MSS per ACK until the window reaches `ssthresh`.
 - **Congestion avoidance**: then about +1 MSS per round trip.
-- **Fast retransmit**: the 3rd duplicate ACK resends the missing segment at once.
-  ssthresh = flight/2 and cwnd = ssthresh + 3·MSS. Each further duplicate adds one MSS.
-- **Partial ACK** in recovery: resend the next hole too. A **full ACK** ends recovery at ssthresh.
+- **Fast retransmit**: the 3rd duplicate ACK resends at once. ssthresh = flight/2 and
+  cwnd = ssthresh + 3·MSS. Each further duplicate adds one MSS.
+- **Partial ACK**: resend the next hole too. A **full ACK** ends recovery.
 - **Timeout**: cwnd drops to 1 MSS and slow start begins again.
 
-An ACK only counts as a duplicate if it acknowledges nothing new, carries nothing, leaves the window
-unchanged and arrives while data is outstanding. Window updates and probe replies don't trigger fast
-retransmit.
-
-#### Links
-
-TCP only needs an [`ILink`](src/SimpleTcp/Link/ILink.cs): send a packet, receive a packet with a
-timeout.
-
-| Link | What it is |
-|---|---|
-| `UdpLink` | The real one: one TCP segment per datagram of our `UdpSocket` |
-| `InMemoryNetwork` | Queues in memory; behaves like IP (packets to nobody vanish) |
-| `LossyLink` | Wraps any link and damages its incoming traffic, reproducibly from a seed |
+Window updates and probe replies don't count as duplicate ACKs.
 
 ## How it was built
 
 ### Rules
 
 1. **Nothing from `System.Net`.** Every project also removes the `System.Net.Http` import that .NET
-   adds by default, so it isn't even in scope. General .NET pieces that aren't networking are allowed:
-   `System.IO.Stream`, threading, `Stopwatch`/`TickCount64`, `RandomNumberGenerator`,
-   `BinaryPrimitives`.
+   adds by default. General .NET pieces that aren't networking are allowed: `System.IO.Stream`,
+   threading, `TickCount64`, `RandomNumberGenerator`, `BinaryPrimitives`, `Process` (for interop
+   tests).
 2. **NUnit is the only outside package**, and only in the test projects.
-3. **Tests first.** Every feature started as a failing test (shown red, usually as a build failure
-   because the type didn't exist yet). Then came just enough code to make it pass, and the suite was
-   rerun several times to catch timing-dependent flakiness.
-4. **Administrator-only tests** are marked `[Category("Admin")]` and report as *Ignored* without
-   elevation, so a normal `dotnet test` stays green.
+3. **Tests first.** Every feature started as a failing test. Then came just enough code to make it
+   pass, and the suite was rerun several times to catch timing-dependent flakiness.
+4. **Tests that need special access skip themselves** instead of failing:
+   - `[Category("Admin")]`: raw Windows sockets; reported as *Ignored* without Administrator.
+   - `[Category("Tun")]`: the real `tun0`; reported as *Ignored* on Windows or when `tun0` is missing.
 
 ### Order of work
 
-Each layer was finished and proven on real packets before the next one started:
-
 | # | Step | Proven by |
 |---|---|---|
-| 1 | Winsock bindings, `IPv4Address`, `NetSocket` | UDP round trip on loopback, plus an experiment proving raw send and receive-all work |
-| 2 | UDP packets: checksum, header, build/parse, IPv4 header | Hand-computed checksums, a real captured IPv4 header |
-| 3 | `UdpSocket` over raw sockets | Exchanges with a normal Windows UDP socket in both directions |
-| 4 | TCP wire format: `SeqNum`, `TcpSegment` | A SYN segment computed byte-for-byte by hand |
-| 5 | Links: `ILink`, in-memory network, lossy link, `UdpLink` | Seeded drop/duplicate/delay behaviour |
+| 1 | Winsock bindings, `IPv4Address`, `NetSocket` | UDP round trip on loopback; raw send and receive-all experiments |
+| 2 | UDP packets: checksum, header, build/parse | Hand-computed checksums, a real captured IPv4 header |
+| 3 | `UdpSocket` over raw Windows sockets | Exchanges with a normal Windows UDP socket in both directions |
+| 4 | TCP wire format: `SeqNum`, `TcpSegment` | A SYN segment computed byte for byte by hand |
+| 5 | Links: in-memory network, lossy link, `UdpLink` | Seeded drop/duplicate/delay behaviour |
 | 6 | Handshake, `TcpStack`, `TcpServer` | Wire tests of every SYN/ACK/RST rule; 20 % loss |
 | 7 | Data transfer | MSS splitting, window limits, a 1 MB transfer |
 | 8 | Reliability | RTO numbers from RFC 6298, reassembly, 256 KB at 10 % loss |
-| 9 | Closing, `TcpStream` | Every close sequence in the state diagram, step by step |
-| 10 | Flow control | Window shrinking and announcing, zero-window probing, a 2 KB reader |
+| 9 | Closing, `TcpStream` | Every close sequence in the state diagram |
+| 10 | Flow control | Window shrinking and announcing, zero-window probing |
 | 11 | Congestion control | Exact Reno/NewReno numbers; slow start counted segment by segment |
-| 12 | TCP over real `UdpLink`, echo demo | 1 MB over raw sockets, intact, both sides closed cleanly |
+| 12 | TCP over real `UdpLink`, echo demo | 1 MB over raw Windows sockets, both sides closed cleanly |
+| 13 | IP layer split into `SimpleIp`; TUN device, IPv4, ICMP | A real header reproduced byte for byte; **Linux `ping` answered** |
+| 14 | UDP over our own IP | **Linux `nc -u`** both ways; the kernel accepts our ICMP port unreachable |
+| 15 | TCP over our own IP (`IpLink`) | **Linux `nc`** both ways, **1 MB each way** intact, **`curl`** fetches a page |
 
 ### Kinds of tests
 
-- **Unit tests** for the pure pieces, with numbers worked out by hand: checksums, headers, `SeqNum`,
-  `ByteBuffer`, `ReassemblyQueue`, `RtoEstimator`, `CongestionControl`.
-- **Wire tests** (`*WireTests.cs`): a hand-driven peer
-  ([`RawPeer`](tests/SimpleTcp.Tests/HandshakeWireTests.cs)) sends segments we write byte-for-byte and
-  checks every field of every reply. This is how each RFC rule is pinned down.
-- **End-to-end tests**: two stacks on an in-memory network, often through `LossyLink` with several
-  seeds. Large transfers are checked with SHA-256.
-- **Administrator tests**: the same scenarios over real raw sockets.
+- **Unit tests** for the pure pieces, with numbers worked out by hand: checksums, headers, ICMP,
+  `SeqNum`, `ByteBuffer`, `ReassemblyQueue`, `RtoEstimator`, `CongestionControl`.
+- **Wire tests** (`*WireTests.cs`): a hand-driven peer ([`RawPeer`](tests/SimpleTcp.Tests/HandshakeWireTests.cs))
+  sends segments written byte for byte and checks every field of every reply. This is how each RFC
+  rule is pinned down.
+- **End-to-end tests**: whole stacks in memory, often through `LossyLink` with several seeds; large
+  transfers are checked with SHA-256.
+- **Interop tests**: the `Tun` tests start real Linux tools (`ping`, `nc`, `curl`) against our stack.
+  They also read the kernel's own counters (`/proc/net/snmp`) to confirm it accepted our ICMP messages.
+  The `Admin` tests run over real raw Windows sockets.
 
-| Project | Tests | Need Administrator |
-|---|---|---|
-| SimpleNetSockets.Tests | 26 | 2 |
-| SimpleUdp.Tests | 34 | 9 |
-| SimpleTcp.Tests | 141 | 4 |
+| Project | Tests | `Admin` (Windows) | `Tun` (Linux) |
+|---|---|---|---|
+| SimpleNetSockets.Tests | 26 | 2 | — |
+| SimpleIp.Tests | 53 | — | 4 |
+| SimpleUdp.Tests | 36 | 9 | 3 |
+| SimpleTcp.Tests | 136 | 4 | 5 |
 
 ## Project layout
 
 ```
 simple-netlib/
 ├── SimpleNetLib.sln
+├── Directory.Build.props     keeps Linux build output (bin-linux/, obj-linux/) apart from Windows'
+├── scripts/                  tun-up.sh, tun-down.sh
 ├── src/
-│   ├── SimpleNetSockets/     Native/Winsock.cs, NetSocket, IPv4Address, IpEndpoint, NetException
-│   ├── SimpleUdp/            UdpSocket, UdpPacket, UdpHeader, IPv4Header, InternetChecksum
+│   ├── SimpleNetSockets/     IPv4Address, IpEndpoint, NetException, NetSocket, Native/Winsock.cs
+│   ├── SimpleIp/             IpStack, IPv4Packet, IPv4Header, IpPacket, Icmp, InternetChecksum, IpProtocol
+│   │   ├── Linux/            Libc (P/Invoke), TunDevice
+│   │   └── Link/             ILink, IpLink, InMemoryNetwork, LossyLink, PacketWire, QueuePacketDevice
+│   ├── SimpleUdp/            UdpLayer + UdpPort (Linux), UdpSocket (Windows), UdpPacket, UdpHeader
 │   ├── SimpleTcp/            TcpStack, TcpServer, TcpConnection, TcpStream, TcpSegment, SeqNum,
 │   │   │                     TcpSettings, RtoEstimator, CongestionControl, ReassemblyQueue, ByteBuffer
-│   │   └── Link/             ILink, UdpLink, InMemoryNetwork, LossyLink
-│   └── SimpleTcp.Demo/       line-echo server and client
+│   │   └── Link/             UdpLink
+│   └── SimpleTcp.Demo/       line-echo server and client (Windows)
 └── tests/
     ├── SimpleNetSockets.Tests/
+    ├── SimpleIp.Tests/
     ├── SimpleUdp.Tests/
     └── SimpleTcp.Tests/
 ```
 
-Each library references only the one below it: SimpleTcp → SimpleUdp → SimpleNetSockets.
+Each library references the one below it: SimpleTcp → SimpleUdp → SimpleIp → SimpleNetSockets.
 
 ## Limitations
 
-**Not implemented at all**: IPv6, IP fragmentation (keep datagrams under the MTU; the default
-MSS of 1400 does), TCP options other than MSS (no window scaling, so windows are at most 64 KB; no
-SACK; no timestamps), keep-alive, urgent data, and interop with real TCP (see
-[why](#why-does-tcp-sit-on-top-of-udp)).
+**Not implemented**:
+- IPv6.
+- IPv4 fragment reassembly. Fragments are dropped; our packets set Don't Fragment.
+- IP options.
+- ARP and Ethernet. TUN works with IP packets, so neither is needed; a TAP device would need both.
+- TCP options other than MSS: no window scaling (so windows are at most 64 KB), no SACK, no timestamps.
+- Keep-alive and urgent data.
+- On Windows, interop with real TCP.
 
-**Known shortcuts**. Each is marked in the code with a `// shortcut:` comment that says when it
-would need fixing:
+**Not yet verified**: all Linux interop tests use a clean link. Behaviour under real loss (for
+example `tc netem` on `tun0`, which needs root) is only covered by our simulated `LossyLink`.
+
+**Known shortcuts**. Each is marked in the code with a `// shortcut:` comment:
 
 | Where | Shortcut |
 |---|---|
+| `IpStack` | No fragment reassembly |
+| `IpStack` | Unknown protocols are dropped without ICMP "protocol unreachable" |
 | `TcpConnection` | Simultaneous open (both sides send SYN at once) isn't supported |
 | `TcpConnection` | No Nagle algorithm: small writes go out as small segments |
 | `TcpConnection` | FIN-WAIT-2 has no timeout: a peer that never closes keeps the connection open |
@@ -480,24 +508,29 @@ would need fixing:
 | `TcpServer` | Connections mid-handshake when the listener closes are left to time out |
 | `CongestionControl` | No window reset after an idle period |
 | `ReassemblyQueue` | A plain list scanned on every take (fine for one window's worth) |
-| `UdpSocket` | Every socket has its own receive-all listener and sees all traffic |
+| `UdpSocket` | Every Windows socket has its own receive-all listener and sees all traffic |
 
 **Performance**: plain Reno recovers slowly from several losses in one window. Our receiver also
-answers every duplicated segment with a duplicate ACK, which can trigger fast retransmits that
-aren't needed. On the in-memory network with 10 % loss and 5 % duplication, 256 KB takes about
-2–3 seconds. SACK would fix most of this.
+answers every duplicated segment with a duplicate ACK, which can trigger fast retransmits that aren't
+needed. On the in-memory network with 10 % loss and 5 % duplication, 256 KB takes about 2–3 seconds.
+On a clean `tun0`, 1 MB to or from Linux takes about 0.1 s.
 
 ## References
 
-| RFC | Used for |
+| Source | Used for |
 |---|---|
-| [791](https://www.rfc-editor.org/rfc/rfc791) | IPv4 header |
-| [768](https://www.rfc-editor.org/rfc/rfc768) | UDP |
-| [1071](https://www.rfc-editor.org/rfc/rfc1071) | Internet checksum |
-| [9293](https://www.rfc-editor.org/rfc/rfc9293) | TCP: format, states, segment processing, flow control |
-| [6298](https://www.rfc-editor.org/rfc/rfc6298) | Retransmission timeout |
-| [5681](https://www.rfc-editor.org/rfc/rfc5681) | Congestion control (Reno) |
-| [6582](https://www.rfc-editor.org/rfc/rfc6582) | NewReno partial ACKs |
-| [3390](https://www.rfc-editor.org/rfc/rfc3390) | Initial congestion window |
-| [5961](https://www.rfc-editor.org/rfc/rfc5961) | Challenge ACKs |
-| [1337](https://www.rfc-editor.org/rfc/rfc1337) | Ignoring RST in TIME-WAIT |
+| [RFC 791](https://www.rfc-editor.org/rfc/rfc791) | IPv4 |
+| [RFC 792](https://www.rfc-editor.org/rfc/rfc792) | ICMP: echo, destination unreachable |
+| [RFC 768](https://www.rfc-editor.org/rfc/rfc768) | UDP |
+| [RFC 1071](https://www.rfc-editor.org/rfc/rfc1071) | Internet checksum |
+| [RFC 1122](https://www.rfc-editor.org/rfc/rfc1122) | Host requirements (dropping bad packets, port unreachable) |
+| [RFC 6864](https://www.rfc-editor.org/rfc/rfc6864) | The IPv4 identification field |
+| [RFC 9293](https://www.rfc-editor.org/rfc/rfc9293) | TCP: format, states, segment processing, flow control |
+| [RFC 6298](https://www.rfc-editor.org/rfc/rfc6298) | Retransmission timeout |
+| [RFC 5681](https://www.rfc-editor.org/rfc/rfc5681) | Congestion control (Reno) |
+| [RFC 6582](https://www.rfc-editor.org/rfc/rfc6582) | NewReno partial ACKs |
+| [RFC 3390](https://www.rfc-editor.org/rfc/rfc3390) | Initial congestion window |
+| [RFC 5961](https://www.rfc-editor.org/rfc/rfc5961) | Challenge ACKs |
+| [RFC 1337](https://www.rfc-editor.org/rfc/rfc1337) | Ignoring RST in TIME-WAIT |
+| [RFC 6056](https://www.rfc-editor.org/rfc/rfc6056) | Choosing ephemeral ports |
+| Linux kernel `Documentation/networking/tuntap.rst` | The TUN device |

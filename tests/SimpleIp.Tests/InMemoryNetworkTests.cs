@@ -1,7 +1,6 @@
 using SimpleNetSockets;
-using SimpleTcp;
 
-namespace SimpleTcp.Tests;
+namespace SimpleIp.Tests;
 
 public class InMemoryNetworkTests
 {

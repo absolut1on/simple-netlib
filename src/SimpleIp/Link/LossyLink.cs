@@ -1,6 +1,6 @@
 using SimpleNetSockets;
 
-namespace SimpleTcp;
+namespace SimpleIp;
 
 /// <summary>What can go wrong on the wire. Random delays also reorder packets.</summary>
 public sealed record LinkFaults(int Seed, double DropRate = 0, double DuplicateRate = 0, int MaxDelayMs = 0)

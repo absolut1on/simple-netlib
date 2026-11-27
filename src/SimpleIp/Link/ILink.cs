@@ -1,6 +1,6 @@
 using SimpleNetSockets;
 
-namespace SimpleTcp;
+namespace SimpleIp;
 
 /// <summary>
 /// What TCP sits on: something that moves whole packets between endpoints, with no promises.

@@ -9,6 +9,7 @@
   <ItemGroup>
     <!-- Rule of the project: nothing from System.Net.* -->
     <Using Remove="System.Net.Http" />
+    <Using Include="SimpleIp" />
     <InternalsVisibleTo Include="SimpleTcp.Tests" />
   </ItemGroup>
 

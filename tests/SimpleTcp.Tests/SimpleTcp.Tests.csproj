@@ -19,6 +19,7 @@
   <ItemGroup>
     <Using Include="NUnit.Framework" />
     <Using Remove="System.Net.Http" />
+    <Using Include="SimpleIp" />
   </ItemGroup>
 
   <ItemGroup>

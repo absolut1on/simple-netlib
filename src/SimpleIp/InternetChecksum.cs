@@ -1,6 +1,6 @@
 using SimpleNetSockets;
 
-namespace SimpleUdp;
+namespace SimpleIp;
 
 /// <summary>
 /// The RFC 1071 Internet checksum used by IPv4, UDP and TCP: the one's-complement of the

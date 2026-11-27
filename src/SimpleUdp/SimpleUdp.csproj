@@ -9,10 +9,11 @@
   <ItemGroup>
     <!-- Rule of the project: nothing from System.Net.* -->
     <Using Remove="System.Net.Http" />
+    <Using Include="SimpleIp" />
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\SimpleNetSockets\SimpleNetSockets.csproj" />
+    <ProjectReference Include="..\SimpleIp\SimpleIp.csproj" />
   </ItemGroup>
 
 </Project>
