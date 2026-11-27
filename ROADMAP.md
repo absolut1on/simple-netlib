@@ -226,10 +226,3 @@ About **32 milestones**:
 TLS and SSH are the big ones. The milestone with the most risk is **A1**, because it rewrites the
 concurrency model under everything that already works. The existing 250 tests are what make that
 safe.
-
-## What you'll need to do
-
-- `sudo apt install vsftpd` before F3, and `sudo apt install openssh-server` before G6, inside WSL.
-  Each also needs a small config change (a test user or folder, a listening address), which we'll
-  write down when we get there.
-- Run `sudo bash scripts/tun-up.sh` whenever WSL has restarted.
